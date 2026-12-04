@@ -112,6 +112,8 @@
       <button id="redo" title="Redo (Ctrl+Y)">↷ Redo</button>
     </div>
     <div class="row"><button id="resetAll" style="flex:1">Reset whole pose</button></div>
+    <div class="row"><label style="color:inherit"><input type="checkbox" id="limits"> Realistic joint limits</label></div>
+    <p class="hint">Stops joints bending further than a real body can (knees only bend backward, elbows can't hyperextend, etc.).</p>
   </details>
 
   <details>
@@ -250,6 +252,39 @@ for (const [s, w] of [['l', 'Left'], ['r', 'Right']]) Object.assign(LABELS, {
   [`${s}_shoulder`]: `${w} upper arm`, [`${s}_elbow`]: `${w} forearm`, [`${s}_wrist`]: `${w} hand`,
   [`${s}_hip`]: `${w} thigh`, [`${s}_knee`]: `${w} shin`, [`${s}_ankle`]: `${w} foot`,
 });
+
+// Approximate human range of motion, in degrees [min, max] per axis, for the LEFT side
+// (right side is mirrored). x = bend, y = twist, z = side. Hips (whole body) is free.
+const LIMITS_LEFT = {
+  spine: { x: [-25, 45], y: [-35, 35], z: [-25, 25] },
+  chest: { x: [-25, 40], y: [-35, 35], z: [-25, 25] },
+  neck: { x: [-40, 45], y: [-60, 60], z: [-35, 35] },
+  head: { x: [-35, 35], y: [-30, 30], z: [-20, 20] },
+  l_shoulder: { x: [-180, 60], y: [-90, 90], z: [-45, 180] },
+  l_elbow: { x: [-150, 0], y: [-90, 90], z: [-5, 5] },
+  l_wrist: { x: [-25, 40], y: [-10, 10], z: [-80, 70] },
+  l_hip: { x: [-125, 30], y: [-45, 45], z: [-30, 50] },
+  l_knee: { x: [0, 150], y: [-10, 10], z: [-3, 3] },
+  l_ankle: { x: [-30, 60], y: [-30, 30], z: [-25, 25] },
+};
+const LIMITS = {};
+for (const [n, l] of Object.entries(LIMITS_LEFT)) {
+  LIMITS[n] = l;
+  if (n.startsWith('l_')) LIMITS['r' + n.slice(1)] = { x: l.x, y: [-l.y[1], -l.y[0]], z: [-l.z[1], -l.z[0]] };
+}
+let useLimits = localStorage.getItem('mannequin.limits') === '1';
+function clampJoint(j) {
+  const L = useLimits && LIMITS[j.name];
+  if (!L) return false;
+  const r = j.rotation;
+  let changedAny = false;
+  for (const a of ['x', 'y', 'z']) {
+    const v = THREE.MathUtils.clamp(r[a], L[a][0] * D2R, L[a][1] * D2R);
+    if (v !== r[a]) { r[a] = v; changedAny = true; }
+  }
+  return changedAny;
+}
+const clampAll = () => { for (const n of jointOrder) clampJoint(joints[n]); };
 
 let model = null;     // active model
 let joints = {};      // active model's control joints
@@ -576,7 +611,8 @@ function applyPose(p, { snap = false } = {}) {
     const r = p.rot?.[n] || [0, 0, 0];
     joints[n].rotation.set(r[0] * D2R, r[1] * D2R, r[2] * D2R);
   }
-  curl = { l: p.curl?.l ?? 0.25, r: p.curl?.r ?? 0.25 };
+  clampAll();
+  curl ={ l: p.curl?.l ?? 0.25, r: p.curl?.r ?? 0.25 };
   if (p.hips && !snap) hips.position.fromArray(p.hips);
   else {
     hips.position.copy(model.restHips);
@@ -657,7 +693,10 @@ tctrl.setSpace('local');
 tctrl.setSize(0.75);
 scene.add(tctrl);
 tctrl.addEventListener('dragging-changed', e => { orbit.enabled = !e.value; if (e.value) pushUndo(); else changed(); });
-tctrl.addEventListener('objectChange', syncSliders);
+tctrl.addEventListener('objectChange', () => {
+  if (mode === 'rotate' && selected) clampJoint(selected);
+  syncSliders();
+});
 
 let selected = null;
 let mode = 'rotate';
@@ -704,9 +743,12 @@ jointSel.onchange = () => select(joints[jointSel.value]);
 const axes = ['x', 'y', 'z'];
 const handSide = () => selected && /_wrist$/.test(selected.name) ? selected.name[0] : null;
 function syncSliders() {
+  const L = useLimits && selected && LIMITS[selected.name];
   for (const a of axes) {
     const el = $('r' + a);
     el.disabled = !selected;
+    el.min = L ? L[a][0] : -180;
+    el.max = L ? L[a][1] : 180;
     const deg = selected ? Math.round(selected.rotation[a] * R2D) : 0;
     el.value = deg;
     $('r' + a + 'v').textContent = selected ? deg + '°' : '';
@@ -812,6 +854,17 @@ function resetJoint() {
   syncSliders(); changed();
 }
 $('resetJoint').onclick = resetJoint;
+$('limits').checked = useLimits;
+$('limits').onchange = () => {
+  useLimits = $('limits').checked;
+  localStorage.setItem('mannequin.limits', useLimits ? '1' : '0');
+  if (useLimits) {
+    const before = JSON.stringify(getPose());
+    clampAll();
+    if (JSON.stringify(getPose()) !== before) { undoStack.push(before); redoStack.length = 0; updateUndoBtns(); changed(); }
+  }
+  syncSliders();
+};
 $('deselect').onclick = () => select(null);
 $('modeRot').onclick = () => setMode('rotate');
 $('modeMove').onclick = () => setMode('translate');
