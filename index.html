@@ -316,6 +316,41 @@ for (const p of CLOTH_PARTS) {
   clothMatsWood[p] = new THREE.MeshStandardMaterial({ color: clothes.colors[p], roughness: clothRough[p] });
   clothMatsSkin[p] = new THREE.MeshStandardMaterial({ color: clothes.colors[p], roughness: clothRough[p], vertexColors: true, side: THREE.DoubleSide });
 }
+// Folds: ripples around bending joints, deeper the more the joint bends. Slots:
+// 0/1 knees, 2/3 hip creases, 4 waist, 5/6 sleeves, 7 pant hems (always a little bunched), 8 none.
+const foldBend = new Float32Array(9);
+const FOLD_GLSL = `
+attribute vec4 aFold;      // s (m along limb from joint), angle around limb, slot, amplitude
+attribute vec4 aFoldAxis;  // limb axis (geometry space), frequency (rad / m)
+uniform float uBend[9];
+const float FOLD_SIG[9] = float[9](0.07, 0.07, 0.08, 0.08, 0.07, 0.06, 0.06, 0.06, 1.0);
+float foldOffset(out float slope) {
+  int j = int(aFold.z + 0.5);
+  float b = uBend[j], sig = FOLD_SIG[j];
+  float s = aFold.x, ang = aFold.y, amp = aFold.w, f = aFoldAxis.w;
+  float w = exp(-s * s / (2.0 * sig * sig));
+  float dw = -s / (sig * sig) * w;
+  float ph = s * f + 1.3 * sin(ang * 3.0) + 0.8 * sin(ang);
+  float m = 0.6 + 0.4 * sin(ang * 2.0 + 1.7);
+  float r = 0.5 + 0.5 * sin(ph);   // ridges push outward only, never into the body
+  slope = amp * b * m * (dw * r + w * 0.5 * cos(ph) * f);
+  return amp * b * m * w * r;
+}`;
+for (const p of CLOTH_PARTS) {
+  const folds = p !== 'shoes';
+  clothMatsSkin[p].onBeforeCompile = sh => {
+    sh.uniforms.uBend = { value: foldBend };
+    let vs = sh.vertexShader
+      .replace('#include <common>', '#include <common>\nattribute float aCut;\nvarying float vCut;\n' + (folds ? FOLD_GLSL : ''))
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvCut = aCut;' + (folds ? '\ntransformed += normal * fDisp;' : ''));
+    if (folds) vs = vs.replace('#include <beginnormal_vertex>',
+      '#include <beginnormal_vertex>\nfloat fSlope; float fDisp = foldOffset(fSlope);\nobjectNormal = normalize(objectNormal - aFoldAxis.xyz * fSlope);');
+    sh.vertexShader = vs;
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying float vCut;')
+      .replace('#include <clipping_planes_fragment>', '#include <clipping_planes_fragment>\nif (vCut < 0.0) discard;');
+  };
+}
 const clothRegion = n =>
   /^(spine|chest|[lr]_shoulder)$/.test(n) ? 'shirt' :
   /^(hips|[lr]_hip|[lr]_knee)$/.test(n) ? 'pants' :
@@ -539,43 +574,250 @@ async function buildHuman(key) {
   const restP = new Array(nv);
   for (let i = 0; i < nv; i++) restP[i] = body.getVertexPosition(i, V3()).applyMatrix4(body.matrixWorld);
   const yOf = n => wpos(n).y;
-  const shoulderY = yOf('upperarm_l'), pelvisY = yOf('pelvis'), ankleY = yOf('foot_l');
-  const pick = {
+  const shoulderY = yOf('upperarm_l'), pelvisY = yOf('pelvis'), ankleY = yOf('foot_l'), neckY = yOf('neck_01');  // Signed distance (m) inside each garment's edges. Triangles are taken a little beyond
+  // the edge and the shader clips exactly at 0, which gives clean straight hems.
+  const cutOf = {
+    shirt: i => {
+      const y = restP[i].y;
+      // sleeve edge where the arm hangs below the armpit, hem at the hips, crew neck at the top
+      const lower = /_(shoulder|elbow|wrist)$/.test(vJoint[i]) ? y - (shoulderY - 0.15) : y - (pelvisY - 0.03);
+      return Math.min(lower, neckY + 0.005 - y);
+    },
+    pants: i => Math.min(pelvisY + 0.09 - restP[i].y, restP[i].y - (ankleY + 0.03)),
+    shoes: i => ankleY + 0.065 - restP[i].y,
+  };
+  const candidate = {
+    shirt: j => /_shoulder$/.test(j) || j === 'chest' || j === 'spine' || j === 'hips' || j === 'neck' || /_hip$/.test(j),
+    pants: j => j === 'hips' || /_(hip|knee|ankle)$/.test(j),
+    shoes: j => /_(ankle|knee)$/.test(j),
+  };
+  const pick = {};
+  for (const p of CLOTH_PARTS) pick[p] = i => candidate[p](vJoint[i]) && cutOf[p](i) > -0.08;
+  const waistY = yOf('spine_01'), chestY = yOf('spine_02'), kneeY = yOf('calf_l'), hipY = yOf('thigh_l');
+
+  // How far each garment stands off the skin (metres), before smoothing
+  const offsetOf = {
     shirt: i => {
       const j = vJoint[i], y = restP[i].y;
-      return ((j === 'chest' || j === 'spine' || j === 'hips') && y > pelvisY + 0.02) ||
-        (/_shoulder$/.test(j) && y > shoulderY - 0.15);
+      if (/_shoulder$/.test(j)) return 0.013;
+      if (y > shoulderY + 0.01) return 0.007; // collar / shoulder tops sit close
+      return 0.016;
     },
-    pants: i => {
-      const j = vJoint[i], y = restP[i].y;
-      return (j === 'hips' || /_(hip|knee)$/.test(j)) && y < pelvisY + 0.09 && y > ankleY + 0.05;
-    },
-    shoes: i => {
-      const j = vJoint[i], y = restP[i].y;
-      return /_ankle$/.test(j) || (/_knee$/.test(j) && y < ankleY + 0.07);
-    },
+    // snug waistband, loose legs, hems flared a little so they sit over the shoes
+    pants: i => (restP[i].y > pelvisY - 0.06 ? 0.006 : restP[i].y < ankleY + 0.12 ? 0.02 : 0.013),
+    shoes: () => 0.012,
   };
-  const OFFSET = { shirt: 0.009, pants: 0.006, shoes: 0.011 };
+  const SMOOTH_ITERS = { shirt: 24, pants: 10, shoes: 30 };
+  const MAX_LOFT = { shirt: 6, pants: 3.5, shoes: 4 }; // how far smoothing may lift cloth off concave skin
+
+  // Bind-pose (T-pose) frame, used to lay out the fold pattern
+  const bindM = body.bindMatrix;
+  const bindRotInv = new THREE.Matrix4().extractRotation(bindM).invert();
+  const boneBind = n => V3().setFromMatrixPosition(body.skeleton.boneInverses[bones.indexOf(bone(n))].clone().invert());
+  const seg = (a, b) => { const o = boneBind(a); return { o, ax: boneBind(b).sub(o).normalize() }; };
+  const SEG = {
+    l_knee: seg('calf_l', 'foot_l'), r_knee: seg('calf_r', 'foot_r'),
+    l_hip: seg('thigh_l', 'calf_l'), r_hip: seg('thigh_r', 'calf_r'),
+    l_sh: seg('upperarm_l', 'lowerarm_l'), r_sh: seg('upperarm_r', 'lowerarm_r'),
+    waist: { o: boneBind('spine_01'), ax: new THREE.Vector3(0, 1, 0) },
+  };
+  const hemY = ankleY + 0.06;
+  for (const s of ['l', 'r']) {
+    const k = SEG[`${s}_knee`];
+    SEG[`${s}_hem`] = { o: k.o.clone().addScaledVector(k.ax, (k.o.y - hemY) / -k.ax.y), ax: k.ax };
+  }
+  // fold region per vertex: [uniform slot, segment, amplitude (m), wavelength (m)]
+  const foldOf = (part, i) => {
+    const j = vJoint[i], y = restP[i].y, s = restP[i].x >= 0 ? 'l' : 'r';
+    if (part === 'pants') {
+      if (y < ankleY + 0.2) return [7, SEG[`${s}_hem`], 0.007, 0.03];
+      if (Math.abs(y - kneeY) < 0.2) return [s === 'l' ? 0 : 1, SEG[`${s}_knee`], 0.012, 0.045];
+      if (y > hipY - 0.2 && y < pelvisY - 0.05) return [s === 'l' ? 2 : 3, SEG[`${s}_hip`], 0.009, 0.05]; // stays below the shirt
+    } else if (part === 'shirt') {
+      if (/_shoulder$/.test(j)) return [j[0] === 'l' ? 5 : 6, SEG[`${j[0]}_sh`], 0.006, 0.035];
+      if (y < chestY) return [4, SEG.waist, 0.009, 0.045];
+    }
+    return null;
+  };
+
   const unit = new THREE.Vector3().setFromMatrixScale(body.matrixWorld).x || 1;
   const index = geo.index ? geo.index.array : Array.from({ length: nv }, (_, i) => i);
+  const pos = geo.attributes.position, nrm = geo.attributes.normal;
+  const sIdxA = geo.attributes.skinIndex, sWA = geo.attributes.skinWeight;
+  const chestBone = bones.indexOf(bone('spine_02'));
+  const pelvisBone = bones.indexOf(bone('pelvis')), spine1Bone = bones.indexOf(bone('spine_01'));
+  const downGeo = new THREE.Vector3(0, -1, 0).applyMatrix4(bindRotInv).normalize();
   const clothMeshes = {};
-  for (const part of CLOTH_PARTS) {
+
+  // Shoes: a rounded shoe shape fitted around each foot and fixed to the foot bone
+  const shoeMeshes = [];
+  for (const s of ['l', 'r']) {
+    const fb = bone(`foot_${s}`);
+    const inv = fb.matrixWorld.clone().invert();
+    // build in world-aligned rest space, then express in the bone's frame
+    const wb = new THREE.Box3();
+    for (let i = 0; i < nv; i++)
+      if (vJoint[i] === `${s}_ankle` && restP[i].y < ankleY + 0.02) wb.expandByPoint(restP[i]);
+    wb.min.x -= 0.005; wb.max.x += 0.005; wb.min.z -= 0.006; wb.max.z += 0.01; wb.min.y -= 0.01;
+    const size = wb.getSize(V3()), ctr = wb.getCenter(V3());
+    const g = new THREE.BoxGeometry(2, 2, 2, 12, 8, 16);
+    const p = g.attributes.position;
+    for (let i = 0; i < p.count; i++) {
+      let x = p.getX(i), y = p.getY(i), z = p.getZ(i);
+      const n = y < 0 ? 8 : 2.6; // flat-ish sole, rounded upper
+      const len = Math.pow(Math.abs(x) ** n + Math.abs(y) ** n + Math.abs(z) ** n, 1 / n);
+      const inf = Math.max(Math.abs(x), Math.abs(y), Math.abs(z));
+      x *= inf / len; y *= inf / len; z *= inf / len;
+      if (z > 0) y -= Math.max(0, y + 0.2) * z * 0.35; // toe box slopes down toward the front
+      p.setXYZ(i, ctr.x + x * size.x / 2, ctr.y + y * size.y / 2, ctr.z + z * size.z / 2);
+    }
+    g.applyMatrix4(inv);
+    g.computeVertexNormals();
+    const m = new THREE.Mesh(g, clothMatsWood.shoes);
+    m.castShadow = m.receiveShadow = true;
+    m.visible = false;
+    fb.add(m);
+    shoeMeshes.push(m);
+    meshes.push(m);
+  }
+
+  for (const part of ['shirt', 'pants']) {
     const sel = new Uint8Array(nv);
     for (let i = 0; i < nv; i++) sel[i] = pick[part](i) ? 1 : 0;
+    // close small notches along the cut: a triangle with 2 of 3 corners in pulls in the third
+    for (let pass = 0; pass < 2; pass++) {
+      const add = [];
+      for (let t = 0; t < index.length; t += 3) {
+        const a = index[t], b = index[t + 1], c = index[t + 2];
+        if (sel[a] + sel[b] + sel[c] === 2) add.push(a, b, c);
+      }
+      for (const v of add) sel[v] = 1;
+    }
     const tris = [];
     for (let t = 0; t < index.length; t += 3)
       if (sel[index[t]] && sel[index[t + 1]] && sel[index[t + 2]]) tris.push(index[t], index[t + 1], index[t + 2]);
-    const pos = geo.attributes.position, nrm = geo.attributes.normal;
-    const off = OFFSET[part] / unit;
-    const p2 = new Float32Array(nv * 3);
-    for (let i = 0; i < nv; i++) {
-      p2[i * 3] = pos.getX(i) + nrm.getX(i) * off;
-      p2[i * 3 + 1] = pos.getY(i) + nrm.getY(i) * off;
-      p2[i * 3 + 2] = pos.getZ(i) + nrm.getZ(i) * off;
+
+    // Weld UV-seam duplicates so smoothing doesn't tear the surface apart
+    const canon = new Int32Array(nv).fill(-1), first = [];
+    const keyMap = new Map();
+    for (let i = 0; i < nv; i++) if (sel[i]) {
+      const k = `${Math.round(pos.getX(i) * 1e4)},${Math.round(pos.getY(i) * 1e4)},${Math.round(pos.getZ(i) * 1e4)}`;
+      let c = keyMap.get(k);
+      if (c === undefined) { c = first.length; keyMap.set(k, c); first.push(i); }
+      canon[i] = c;
     }
+    const nc = first.length;
+    const base = new Float32Array(nc * 3), N = new Float32Array(nc * 3), off = new Float32Array(nc);
+    for (let c = 0; c < nc; c++) {
+      const i = first[c];
+      base[c * 3] = pos.getX(i); base[c * 3 + 1] = pos.getY(i); base[c * 3 + 2] = pos.getZ(i);
+      N[c * 3] = nrm.getX(i); N[c * 3 + 1] = nrm.getY(i); N[c * 3 + 2] = nrm.getZ(i);
+      off[c] = offsetOf[part](i) / unit;
+    }
+    const nbr = Array.from({ length: nc }, () => new Set());
+    const edgeCount = new Map();
+    for (let t = 0; t < tris.length; t += 3) for (let e = 0; e < 3; e++) {
+      const a = canon[tris[t + e]], b = canon[tris[t + (e + 1) % 3]];
+      nbr[a].add(b); nbr[b].add(a);
+      const k = a < b ? a * nc + b : b * nc + a;
+      edgeCount.set(k, (edgeCount.get(k) || 0) + 1);
+    }
+    const boundary = new Uint8Array(nc);
+    for (const [k, n] of edgeCount) if (n === 1) { boundary[Math.floor(k / nc)] = 1; boundary[k % nc] = 1; }
+
+    // Inflate, then smooth away the body's muscle detail while keeping clear of the skin
+    let P = new Float32Array(nc * 3);
+    for (let c = 0; c < nc; c++) for (let a = 0; a < 3; a++) P[c * 3 + a] = base[c * 3 + a] + N[c * 3 + a] * off[c];
+    for (let it = 0; it < SMOOTH_ITERS[part]; it++) {
+      const Q2 = new Float32Array(P);
+      for (let c = 0; c < nc; c++) {
+        const ns = nbr[c];
+        if (!ns.size) continue;
+        let ax = 0, ay = 0, az = 0;
+        for (const n of ns) { ax += P[n * 3]; ay += P[n * 3 + 1]; az += P[n * 3 + 2]; }
+        const lam = boundary[c] ? 0.15 : 0.55, inv = 1 / ns.size;
+        const x = P[c * 3] + lam * (ax * inv - P[c * 3]);
+        const y = P[c * 3 + 1] + lam * (ay * inv - P[c * 3 + 1]);
+        const z = P[c * 3 + 2] + lam * (az * inv - P[c * 3 + 2]);
+        // keep each cloth point on its own skin point's normal (no sideways drift, so it
+        // deforms exactly with the skin underneath); smoothing only changes its height
+        let d = (x - base[c * 3]) * N[c * 3] + (y - base[c * 3 + 1]) * N[c * 3 + 1] + (z - base[c * 3 + 2]) * N[c * 3 + 2];
+        d = Math.min(Math.max(d, off[c] * 0.6), off[c] * MAX_LOFT[part]);
+        for (let a = 0; a < 3; a++) Q2[c * 3 + a] = base[c * 3 + a] + N[c * 3 + a] * d;
+      }
+      P = Q2;
+    }
+
+    // Smooth normals across the welded surface
+    const NN = new Float32Array(nc * 3);
+    const va = V3(), vb = V3(), vc = V3();
+    for (let t = 0; t < tris.length; t += 3) {
+      const a = canon[tris[t]], b = canon[tris[t + 1]], c = canon[tris[t + 2]];
+      va.fromArray(P, a * 3); vb.fromArray(P, b * 3).sub(va); vc.fromArray(P, c * 3).sub(va);
+      const fn = vb.cross(vc);
+      for (const k of [a, b, c]) { NN[k * 3] += fn.x; NN[k * 3 + 1] += fn.y; NN[k * 3 + 2] += fn.z; }
+    }
+    const p2 = new Float32Array(nv * 3), n2 = new Float32Array(nv * 3);
+    const fold = new Float32Array(nv * 4), foldAx = new Float32Array(nv * 4);
+    const e1 = V3(), e2 = V3(), dv = V3();
+    for (let i = 0; i < nv; i++) {
+      const c = canon[i];
+      if (c < 0) { // unused vertex: park it on the body surface so bounds stay correct
+        p2[i * 3] = pos.getX(i); p2[i * 3 + 1] = pos.getY(i); p2[i * 3 + 2] = pos.getZ(i);
+        fold[i * 4 + 2] = 8;
+        continue;
+      }
+      const nl = Math.hypot(NN[c * 3], NN[c * 3 + 1], NN[c * 3 + 2]) || 1;
+      for (let a = 0; a < 3; a++) { p2[i * 3 + a] = P[c * 3 + a]; n2[i * 3 + a] = NN[c * 3 + a] / nl; }
+      const f = foldOf(part, i);
+      if (!f) { fold[i * 4 + 2] = 8; continue; }
+      const [slot, sg, amp, wl] = f;
+      dv.fromBufferAttribute(pos, i).applyMatrix4(bindM).sub(sg.o);
+      e1.set(0, 0, 1).addScaledVector(sg.ax, -sg.ax.z).normalize();
+      e2.crossVectors(sg.ax, e1);
+      fold[i * 4] = dv.dot(sg.ax);
+      fold[i * 4 + 1] = Math.atan2(dv.dot(e2), dv.dot(e1));
+      fold[i * 4 + 2] = slot;
+      fold[i * 4 + 3] = amp / unit;
+      const axg = sg.ax.clone().applyMatrix4(bindRotInv).normalize();
+      foldAx[i * 4] = axg.x; foldAx[i * 4 + 1] = axg.y; foldAx[i * 4 + 2] = axg.z;
+      foldAx[i * 4 + 3] = (2 * Math.PI) / wl;
+    }
+
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.BufferAttribute(p2, 3));
-    for (const a of ['normal', 'skinIndex', 'skinWeight', 'color']) g.setAttribute(a, geo.attributes[a]);
+    g.setAttribute('normal', new THREE.BufferAttribute(n2, 3));
+    g.setAttribute('color', geo.attributes.color);
+    g.setAttribute('aFold', new THREE.BufferAttribute(fold, 4));
+    g.setAttribute('aFoldAxis', new THREE.BufferAttribute(foldAx, 4));
+    const cut = new Float32Array(nv);
+    for (let i = 0; i < nv; i++) cut[i] = cutOf[part](i);
+    g.setAttribute('aCut', new THREE.BufferAttribute(cut, 1));
+    if (part === 'shirt') {
+      // Let the lower shirt follow the chest instead of the hips, so the hem hangs rather than clings
+      const si = new Uint16Array(nv * 4), sw = new Float32Array(nv * 4);
+      for (let i = 0; i < nv; i++) {
+        const inf = new Map();
+        for (let c = 0; c < 4; c++) {
+          const w = sWA.getComponent(i, c);
+          if (w > 0) { const b = sIdxA.getComponent(i, c); inf.set(b, (inf.get(b) || 0) + w); }
+        }
+        const t = sel[i] ? THREE.MathUtils.clamp((waistY + 0.03 - restP[i].y) / (waistY + 0.03 - (pelvisY - 0.02)), 0, 1) * 0.8 : 0;
+        if (t > 0) { // move only pelvis / lower-spine influence onto the chest; leave thigh weights alone
+          let moved = 0;
+          for (const [b, w] of inf) if (b === pelvisBone || b === spine1Bone) { inf.set(b, w * (1 - t)); moved += w * t; }
+          inf.set(chestBone, (inf.get(chestBone) || 0) + moved);
+        }
+        const top = [...inf].sort((a, b) => b[1] - a[1]).slice(0, 4);
+        const sum = top.reduce((s, x) => s + x[1], 0) || 1;
+        top.forEach(([b, w], c) => { si[i * 4 + c] = b; sw[i * 4 + c] = w / sum; });
+      }
+      g.setAttribute('skinIndex', new THREE.BufferAttribute(si, 4));
+      g.setAttribute('skinWeight', new THREE.BufferAttribute(sw, 4));
+    } else {
+      g.setAttribute('skinIndex', sIdxA);
+      g.setAttribute('skinWeight', sWA);
+    }
     g.setIndex(tris);
     const cm = new THREE.SkinnedMesh(g, clothMatsSkin[part]);
     cm.position.copy(body.position); cm.quaternion.copy(body.quaternion); cm.scale.copy(body.scale);
@@ -593,8 +835,24 @@ async function buildHuman(key) {
 
   return {
     root, joints: J, restHips: J.hips.position.clone(), hasFingers: true,
-    applyClothes() { for (const p of CLOTH_PARTS) clothMeshes[p].visible = !!clothes[p]; },
+    applyClothes() {
+      clothMeshes.shirt.visible = !!clothes.shirt;
+      clothMeshes.pants.visible = !!clothes.pants;
+      for (const m of shoeMeshes) m.visible = !!clothes.shoes;
+    },
     update() {
+      // how bent each clothing region is (0..1) → fold depth
+      const c01 = v => THREE.MathUtils.clamp(v, 0, 1);
+      const sp = J.spine.rotation, ch = J.chest.rotation;
+      for (const [k, s] of [[0, 'l'], [1, 'r']]) {
+        foldBend[k] = c01(0.1 + J[`${s}_knee`].rotation.x / 2.0);
+        foldBend[2 + k] = c01(0.1 - J[`${s}_hip`].rotation.x / 1.9);
+        armDir.copy(downV).applyQuaternion(J[`${s}_shoulder`].quaternion);
+        foldBend[5 + k] = c01(0.2 + downV.angleTo(armDir) / 2.4);
+      }
+      foldBend[4] = c01(0.15 + Math.max(0, sp.x + ch.x) / 0.9 + Math.abs(sp.z + ch.z) / 1.3 + Math.abs(sp.y + ch.y) / 2.0);
+      foldBend[7] = 0.6;
+
       root.updateMatrixWorld(true);
       bones[0].parent.updateWorldMatrix(true, false);
       for (const b of bones) {
@@ -641,9 +899,13 @@ async function buildHuman(key) {
     box() {
       this.update();
       const b = new THREE.Box3();
-      for (const m of meshes) if (m.visible) for (let i = 0, n = m.geometry.attributes.position.count; i < n; i += 2) {
-        m.getVertexPosition(i, tv);
-        b.expandByPoint(tv.applyMatrix4(m.matrixWorld));
+      for (const m of meshes) {
+        if (!m.visible) continue;
+        m.updateWorldMatrix(false, false); // shoes hang off the foot bones
+        for (let i = 0, n = m.geometry.attributes.position.count; i < n; i += 2) {
+          m.getVertexPosition(i, tv);
+          b.expandByPoint(tv.applyMatrix4(m.matrixWorld));
+        }
       }
       return b;
     },
