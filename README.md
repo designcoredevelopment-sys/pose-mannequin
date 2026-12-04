@@ -6,6 +6,8 @@ A free, poseable 3D mannequin for figure-drawing reference. It runs entirely in 
 - Three models: a classic wooden artist's mannequin, and realistic male and female bodies
 - Click any body part and drag the rotation rings, or use the Bend / Twist / Side sliders
 - Finger curl (open hand → fist) on the realistic models
+- Optional T-shirt, pants and shoes with adjustable colours
+- Realistic joint-limits toggle
 - Move or lift the whole body (select Hips → Move body)
 - 12 preset poses, mirror left/right, flip pose, snap to floor, undo/redo
 - Save poses in the browser, export/import them as a `.json` file
